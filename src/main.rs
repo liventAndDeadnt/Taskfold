@@ -13,7 +13,10 @@ use crate::app_scanner::{scan_installed_apps, DiscoveredApp};
 use crate::config::{
     load_config, save_config, shortcuts_dir, AppConfig, AppEntry, FolderGroup, ThemeMode,
 };
-use crate::ipc::{drain_commands, send_command, start_server, IpcCommand, WM_TASKFOLD_IPC};
+use crate::ipc::{
+    acquire_single_instance, drain_commands, send_command, send_command_with_retry, start_server,
+    IpcCommand, WM_TASKFOLD_IPC,
+};
 use crate::shortcut::{
     app_entry_from_dropped_path, cleanup_group_artifacts, rebuild_icon_and_shortcut,
     shortcut_path_for,
@@ -121,29 +124,32 @@ fn main() {
     let action = parse_cli();
 
     // Fast path: if Taskfold daemon is already running, forward command over Named Pipe & exit in <5ms!
-    match &action {
+    let ipc_cmd = match &action {
         LaunchAction::OpenGroup(id) => {
             let pt = get_cursor_pos();
-            if send_command(&IpcCommand::OpenGroup {
+            Some(IpcCommand::OpenGroup {
                 group_id: id.clone(),
                 x: pt.x,
                 y: pt.y,
-            }) {
-                return;
-            }
+            })
         }
-        LaunchAction::ShowManager => {
-            if send_command(&IpcCommand::ShowManager { group_id: None }) {
-                return;
-            }
-        }
-        LaunchAction::DaemonOnly => {
-            // If another daemon is already alive, don't spawn a duplicate
-            if send_command(&IpcCommand::ShowManager { group_id: None }) {
-                return;
-            }
+        LaunchAction::ShowManager => Some(IpcCommand::ShowManager { group_id: None }),
+        LaunchAction::DaemonOnly => None,
+    };
+
+    if let Some(ref cmd) = ipc_cmd {
+        if send_command(cmd) {
+            return;
         }
     }
+
+    // Strict OS-level single-instance guard so two daemons / tray icons can NEVER spawn concurrently.
+    let Some(_instance_guard) = acquire_single_instance() else {
+        if let Some(ref cmd) = ipc_cmd {
+            let _ = send_command_with_retry(cmd);
+        }
+        return;
+    };
 
     // No daemon running yet, start the lightweight single-instance daemon.
     // OleInitialize initializes STA COM plus native OLE drag-and-drop (SHDoDragDrop to Taskbar/Desktop).

@@ -1,20 +1,54 @@
 use std::sync::{Mutex, OnceLock};
 use windows::core::HSTRING;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_PIPE_CONNECTED, HWND, LPARAM, WPARAM,
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_PIPE_CONNECTED, HANDLE, HWND, LPARAM,
+    WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
+    CreateFileW, FlushFileBuffers, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES,
     FILE_GENERIC_WRITE, FILE_SHARE_NONE, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, WaitNamedPipeW, PIPE_READMODE_BYTE,
     PIPE_TYPE_BYTE, PIPE_UNLIMITED_INSTANCES, PIPE_WAIT,
 };
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::System::Threading::CreateMutexW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, PostMessageW, ASFW_ANY, WM_APP,
+};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\Taskfold_IPC_v1";
+const SINGLE_INSTANCE_MUTEX: &str = r"Local\Taskfold_SingleInstance_v1";
 pub const WM_TASKFOLD_IPC: u32 = WM_APP + 101;
+
+/// Holds the named OS mutex ensuring only one Taskfold daemon (and one System Tray icon) can ever exist.
+pub struct SingleInstanceGuard {
+    handle: HANDLE,
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.handle.is_invalid() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+/// Attempts to claim single-instance ownership for the Taskfold daemon.
+/// Returns `None` if another Taskfold daemon instance is already running.
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    unsafe {
+        let name = HSTRING::from(SINGLE_INSTANCE_MUTEX);
+        let handle = CreateMutexW(None, false, &name).ok()?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let _ = CloseHandle(handle);
+            return None;
+        }
+        Some(SingleInstanceGuard { handle })
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum IpcCommand {
@@ -76,15 +110,30 @@ pub fn drain_commands() -> Vec<IpcCommand> {
 /// Attempts to send a command to an already-running Taskfold daemon.
 /// Returns true if delivered successfully in a few milliseconds.
 pub fn send_command(cmd: &IpcCommand) -> bool {
+    send_command_to_pipe(PIPE_NAME, cmd, 3, false)
+}
+
+/// Extended retry send used when we already know another daemon owns the single-instance mutex
+/// (e.g., it is mid-startup or rotating its Named Pipe instance).
+pub fn send_command_with_retry(cmd: &IpcCommand) -> bool {
+    send_command_to_pipe(PIPE_NAME, cmd, 20, true)
+}
+
+fn send_command_to_pipe(
+    pipe_path: &str,
+    cmd: &IpcCommand,
+    attempts: usize,
+    wait_if_missing: bool,
+) -> bool {
     let payload = cmd.encode();
-    let pipe_name = HSTRING::from(PIPE_NAME);
+    let pipe_name = HSTRING::from(pipe_path);
 
     unsafe {
-        // Brief retry in case the server is rotating pipe instances
-        for _ in 0..3 {
+        for attempt in 0..attempts {
+            // Server creates PIPE_ACCESS_INBOUND (client -> server only), so client MUST open write-only!
             let handle = CreateFileW(
                 &pipe_name,
-                FILE_GENERIC_WRITE.0 | FILE_GENERIC_READ.0,
+                FILE_GENERIC_WRITE.0,
                 FILE_SHARE_NONE,
                 None,
                 OPEN_EXISTING,
@@ -98,11 +147,20 @@ pub fn send_command(cmd: &IpcCommand) -> bool {
                     let ok = WriteFile(h, Some(payload.as_bytes()), Some(&mut written), None)
                         .is_ok()
                         && written == payload.len() as u32;
+                    let _ = FlushFileBuffers(h);
                     let _ = CloseHandle(h);
+                    if ok {
+                        let _ = AllowSetForegroundWindow(ASFW_ANY);
+                    }
                     return ok;
                 }
                 _ => {
-                    if !WaitNamedPipeW(&pipe_name, 80).as_bool() {
+                    if WaitNamedPipeW(&pipe_name, 80).as_bool() {
+                        continue;
+                    }
+                    if wait_if_missing && attempt + 1 < attempts {
+                        std::thread::sleep(std::time::Duration::from_millis(35));
+                    } else {
                         break;
                     }
                 }
@@ -196,6 +254,62 @@ mod tests {
                 assert_eq!(y, 1050);
             }
             _ => panic!("wrong decoded variant"),
+        }
+    }
+
+    #[test]
+    fn test_named_pipe_inbound_client_write_delivery() {
+        let test_pipe = format!(r"\\.\pipe\Taskfold_IPC_test_{}", std::process::id());
+        let pipe_for_srv = test_pipe.clone();
+
+        let srv = std::thread::spawn(move || unsafe {
+            let name = HSTRING::from(pipe_for_srv.as_str());
+            let pipe = CreateNamedPipeW(
+                &name,
+                PIPE_ACCESS_INBOUND,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                None,
+            );
+            assert!(!pipe.is_invalid());
+            let connected =
+                ConnectNamedPipe(pipe, None).is_ok() || GetLastError() == ERROR_PIPE_CONNECTED;
+            assert!(connected);
+
+            let mut buf = [0u8; 256];
+            let mut read = 0u32;
+            let _ = ReadFile(pipe, Some(&mut buf), Some(&mut read), None);
+            let _ = DisconnectNamedPipe(pipe);
+            let _ = CloseHandle(pipe);
+            String::from_utf8_lossy(&buf[..read as usize]).to_string()
+        });
+
+        let sent = send_command_to_pipe(
+            &test_pipe,
+            &IpcCommand::OpenGroup {
+                group_id: "quick-apps".into(),
+                x: 500,
+                y: 900,
+            },
+            15,
+            true,
+        );
+        assert!(
+            sent,
+            "client should connect and write to PIPE_ACCESS_INBOUND server"
+        );
+
+        let received = srv.join().unwrap();
+        match IpcCommand::decode(&received).expect("valid IPC payload") {
+            IpcCommand::OpenGroup { group_id, x, y } => {
+                assert_eq!(group_id, "quick-apps");
+                assert_eq!(x, 500);
+                assert_eq!(y, 900);
+            }
+            other => panic!("unexpected decoded command: {other:?}"),
         }
     }
 }
