@@ -57,6 +57,12 @@ To build and install directly to `%LOCALAPPDATA%\Taskfold\taskfold.exe` with a S
 .\install.ps1
 ```
 
+To uninstall Taskfold (pass `-PurgeData` to also delete saved folders and config):
+
+```powershell
+.\uninstall.ps1
+```
+
 ### Usage
 
 1. Run `taskfold.exe` to open the folder manager (this also starts the System Tray daemon).
